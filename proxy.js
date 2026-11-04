@@ -395,7 +395,7 @@ function ensureAgentShape(body) {
 
 // Re-joins a forced-streaming SSE response into a single OpenAI chat.completion JSON object.
 // Returns null when the upstream streamed no `choices` at all (so the caller can retry).
-async function collectCompletion(up) {
+async function collectCompletion(up, onChunk) {
   let id = null;
   let model = null;
   let finishReason = null;
@@ -407,7 +407,7 @@ async function collectCompletion(up) {
   let sawChoice = false;
   let sawDone = false;
   try {
-    for await (const payload of sseEvents(up.body)) {
+    for await (const payload of sseEvents(up.body, onChunk)) {
       if (sawDone) continue;
       if (payload === "[DONE]") {
         sawDone = true;
@@ -571,11 +571,17 @@ async function handleClaudeMessages(req, res, body) {
 
   const ac = new AbortController();
   let done = false;
+  let clientGone = false;
   req.on("close", () => {
+    clientGone = true;
     if (!done) ac.abort();
   });
+  const stalledNote = `upstream stalled (no bytes for ${Math.round(UPSTREAM_IDLE_MS / 1000)}s)`;
 
   const attempt = async (token, retried) => {
+    // One abort controller per attempt: the watchdog only kills the stalled attempt, the
+    // master `ac` (client aborts) stays alive for the 401-refresh retry too.
+    const upAc = new AbortController();
     const headers = {
       "content-type": "application/json",
       accept: stream ? "text/event-stream" : "application/json",
@@ -587,10 +593,10 @@ async function handleClaudeMessages(req, res, body) {
     };
     let up;
     try {
-      up = await fetch(CLAUDE.messagesUrl, { method: "POST", headers, body: JSON.stringify(payload), signal: ac.signal });
+      up = await fetch(CLAUDE.messagesUrl, { method: "POST", headers, body: JSON.stringify(payload), signal: upAc.signal });
     } catch (e) {
+      if (ac.signal.aborted || req.destroyed) return; // client went away
       done = true;
-      if (ac.signal.aborted) return;
       log(`${tag} → connection error: ${e.message}`);
       return sendJson(res, 502, { type: "error", error: { type: "api_error", message: `anthropic connection error: ${e.message}` } });
     }
@@ -626,9 +632,27 @@ async function handleClaudeMessages(req, res, body) {
         connection: "keep-alive",
       });
       try {
-        for await (const chunk of up.body) {
-          if (res.writableEnded) break;
-          res.write(chunk);
+        let sseStalled = false;
+        const idle = idleWatchdog(() => {
+          sseStalled = true;
+          upAc.abort();
+        });
+        idle.kick();
+        try {
+          for await (const chunk of up.body) {
+            idle.kick();
+            if (res.writableEnded) break;
+            res.write(chunk);
+          }
+          idle.end();
+        } catch (e) {
+          idle.end();
+          if (sseStalled) {
+            // Anthropic's SSE already reached the client; closing the stream is the honest signal.
+            log(`${tag} → ${stalledNote}${res.writableEnded ? "" : " — ending the stream"}`);
+          } else if (!ac.signal.aborted) {
+            log(`${tag} → stream interrupted: ${e.message}`);
+          }
         }
       } catch (e) {
         if (!ac.signal.aborted) log(`${tag} → stream interrupted: ${e.message}`);
@@ -639,7 +663,22 @@ async function handleClaudeMessages(req, res, body) {
       return;
     }
 
-    const text = await up.text();
+    let bodyStalled = false;
+    const idle = idleWatchdog(() => {
+      bodyStalled = true;
+      upAc.abort();
+    });
+    let text;
+    try {
+      text = await readBodyText(up, () => idle.kick());
+      idle.end();
+    } catch (e) {
+      idle.end();
+      done = true;
+      const msg = bodyStalled ? `${stalledNote}; please retry` : `anthropic stream error: ${e.message}`;
+      log(`${tag} → ${msg}`);
+      return sendJson(res, 502, { type: "error", error: { type: "api_error", message: msg } });
+    }
     done = true;
     res.writeHead(up.status, { ...CORS, "content-type": "application/json" });
     res.end(text);
@@ -1063,10 +1102,11 @@ class AnthropicStream {
 }
 
 // Iterate "data:" payloads of an SSE body.
-async function* sseEvents(body) {
+async function* sseEvents(body, onChunk) {
   const decoder = new TextDecoder("utf-8");
   let buf = "";
   for await (const chunk of body) {
+    if (onChunk) onChunk();
     buf += decoder.decode(chunk, { stream: true });
     let i;
     while ((i = buf.indexOf("\n")) >= 0) {
@@ -1083,6 +1123,45 @@ async function* sseEvents(body) {
 const RETRYABLE = new Set([429, 500, 502, 503, 529]);
 const MAX_ATTEMPTS = 5;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Zen sometimes stops mid-response: the HTTP request is open, the SSE stream just never delivers
+// another byte and never ends. Without a watchdog the proxy (and therefore the client) hangs until
+// the caller's own idle timeout — pi-ai gives up after 300 s with "stream idle timeout". The
+// watchdog aborts the upstream instead and the read loop treats it like an empty/error stream.
+const UPSTREAM_IDLE_MS = Number(process.env.ZEN_IDLE_TIMEOUT_MS || 45_000);
+
+// Returns {kick, end}. Call kick() after every byte received from upstream; if nothing arrives for
+// UPSTREAM_IDLE_MS, onIdle() runs (exactly once per stream).
+function idleWatchdog(onIdle) {
+  let timer = null;
+  let fired = false;
+  return {
+    kick() {
+      if (fired) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (fired) return;
+        fired = true;
+        onIdle();
+      }, UPSTREAM_IDLE_MS);
+    },
+    end() {
+      fired = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
+}
+
+// Same as Response.text(), but feeds onChunk with every body chunk so a watchdog can see progress.
+async function readBodyText(up, onChunk) {
+  const decoder = new TextDecoder("utf-8");
+  let out = "";
+  for await (const chunk of up.body) {
+    if (onChunk) onChunk();
+    out += decoder.decode(chunk, { stream: true });
+  }
+  return out;
+}
 
 // Zen's free endpoint sometimes answers 503 with an empty body, or a 200 SSE stream that carries no
 // content at all (just [DONE]). Nothing has reached the client at that point, so retry transparently.
@@ -1133,20 +1212,27 @@ async function handleMessages(req, res, rawBody) {
 
   const ac = new AbortController();
   let done = false;
+  let clientGone = false;
   req.on("close", () => {
+    clientGone = true;
     if (!done) ac.abort();
   });
+  const stalledNote = `upstream stalled (no bytes for ${Math.round(UPSTREAM_IDLE_MS / 1000)}s)`;
   const tag = `${requestedModel}→${upstreamBody.model} ${free ? "free" : "paid"} ${upstreamBody.stream ? "stream" : "sync"} msgs=${upstreamBody.messages.length} tools=${upstreamBody.tools?.length || 0}`;
   const elapsed = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
 
   let currentIds = ids;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let up;
+    // One abort controller per attempt: the watchdog only kills the stalled attempt, the
+    // master `ac` (client aborts) stays alive across retries.
+    const upAc = new AbortController();
+    let stalled = false;
     try {
-      up = await fetchUpstream(wire, ac.signal, tag, currentIds, req);
+      up = await fetchUpstream(wire, upAc.signal, tag, currentIds, req);
     } catch (e) {
+      if (ac.signal.aborted || req.destroyed) return; // client went away
       done = true;
-      if (ac.signal.aborted) return; // client went away
       log(`${tag} → upstream connection error: ${e.message}`);
       const err = anthropicError(502, "api_error", `upstream connection error: ${e.message}`);
       return sendJson(res, err.status, err.body);
@@ -1176,12 +1262,25 @@ async function handleMessages(req, res, rawBody) {
       // Free tier only serves streaming agent-shaped requests, so a non-streaming caller gets its
       // reply re-joined from the upstream SSE stream before we translate it to Anthropic format.
       let json;
+      const idle = idleWatchdog(() => {
+        stalled = true;
+        upAc.abort();
+      });
       try {
-        json = await collectCompletion(up);
+        json = await collectCompletion(up, () => idle.kick());
+        idle.end();
       } catch (e) {
+        idle.end();
+        if (clientGone) { done = true; return; }
+        if (stalled && attempt < MAX_ATTEMPTS) {
+          log(`${tag} → ${stalledNote} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
+          await sleep(1000 * attempt);
+          continue; // nothing reached the client, so it is safe to retry
+        }
         done = true;
-        log(`${tag} → aggregation error: ${e.message}`);
-        const err = anthropicError(502, "api_error", `upstream error: ${e.message}`);
+        const msg = stalled ? `${stalledNote}; please retry` : `upstream error: ${e.message}`;
+        log(`${tag} → aggregation error: ${msg}`);
+        const err = anthropicError(502, "api_error", msg);
         return sendJson(res, err.status, err.body);
       }
       if (!json) {
@@ -1204,7 +1303,28 @@ async function handleMessages(req, res, rawBody) {
     }
 
     if (!upstreamBody.stream) {
-      const text = await up.text();
+      let paidStalled = false;
+      const idle = idleWatchdog(() => {
+        paidStalled = true;
+        upAc.abort();
+      });
+      let text;
+      try {
+        text = await readBodyText(up, () => idle.kick());
+        idle.end();
+      } catch (e) {
+        idle.end();
+        if (clientGone) { done = true; return; }
+        if (paidStalled && attempt < MAX_ATTEMPTS) {
+          log(`${tag} → ${stalledNote} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
+          await sleep(1000 * attempt);
+          continue;
+        }
+        done = true;
+        const msg = paidStalled ? `${stalledNote}; please retry` : `upstream stream error: ${e.message}`;
+        const err = anthropicError(502, "api_error", msg);
+        return sendJson(res, err.status, err.body);
+      }
       done = true;
       let json;
       try {
@@ -1227,8 +1347,13 @@ async function handleMessages(req, res, rawBody) {
     let sawDone = false;
     let sawChoice = false;
     let ordinal = 0;
+    const idle = idleWatchdog(() => {
+      stalled = true;
+      upAc.abort();
+    });
+    idle.kick();
     try {
-      for await (const payload of sseEvents(up.body)) {
+      for await (const payload of sseEvents(up.body, () => idle.kick())) {
         if (sawDone) continue; // Zen appends a {"choices":[],"cost":"0"} line after [DONE]
         if (payload === "[DONE]") {
           sawDone = true;
@@ -1262,19 +1387,31 @@ async function handleMessages(req, res, rawBody) {
         }
         if (choice.finish_reason) finishReason = choice.finish_reason;
       }
+      idle.end();
     } catch (e) {
-      done = true;
-      if (ac.signal.aborted) {
+      idle.end();
+      if (stalled) {
+        log(`${tag} → ${stalledNote} after ${elapsed()}`);
+        if (stream.started) {
+          done = true;
+          stream.error(`[zen upstream] ${stalledNote}; please retry`);
+          return;
+        }
+        // nothing reached the client yet — fall through to the empty-stream retry below
+      } else if (ac.signal.aborted) {
+        done = true;
         log(`${tag} → client aborted after ${elapsed()}`);
         return;
+      } else {
+        done = true;
+        log(`${tag} → stream read error: ${e.message}`);
+        if (stream.started) stream.error(`upstream stream error: ${e.message}`);
+        else {
+          const err = anthropicError(502, "api_error", `upstream stream error: ${e.message}`);
+          sendJson(res, err.status, err.body);
+        }
+        return;
       }
-      log(`${tag} → stream read error: ${e.message}`);
-      if (stream.started) stream.error(`upstream stream error: ${e.message}`);
-      else {
-        const err = anthropicError(502, "api_error", `upstream stream error: ${e.message}`);
-        sendJson(res, err.status, err.body);
-      }
-      return;
     }
 
     if (!sawChoice && !stream.started) {
@@ -1379,17 +1516,25 @@ async function handleChatCompletions(req, res, rawBody) {
 
   const ac = new AbortController();
   let done = false;
+  let clientGone = false;
   req.on("close", () => {
+    clientGone = true;
     if (!done) ac.abort();
   });
 
   let currentIds = ids;
   let currentForwarded = forwarded;
+  const stalledNote = `upstream stalled (no bytes for ${Math.round(UPSTREAM_IDLE_MS / 1000)}s)`;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let up;
+    // One abort controller per attempt: the watchdog only kills the stalled attempt, the
+    // master `ac` (client aborts) stays alive across retries.
+    const upAc = new AbortController();
+    let stalled = false;
     try {
-      up = await fetch(CONFIG.upstreamUrl, { method: "POST", headers: currentForwarded, body: JSON.stringify(wire) });
+      up = await fetch(CONFIG.upstreamUrl, { method: "POST", headers: currentForwarded, body: JSON.stringify(wire), signal: upAc.signal });
     } catch (e) {
+      if (ac.signal.aborted || req.destroyed) return; // client went away
       done = true;
       log(`${tag} → upstream connection error: ${e.message}`);
       return sendJson(res, 502, { error: { message: `upstream connection error: ${e.message}`, type: "api_error" } });
@@ -1425,12 +1570,25 @@ async function handleChatCompletions(req, res, rawBody) {
       // Free tier only serves streaming agent-shaped requests, so a non-streaming caller's
       // reply must be re-joined from the upstream SSE stream into one chat.completion object.
       let json;
+      const idle = idleWatchdog(() => {
+        stalled = true;
+        upAc.abort();
+      });
       try {
-        json = await collectCompletion(up);
+        json = await collectCompletion(up, () => idle.kick());
+        idle.end();
       } catch (e) {
+        idle.end();
+        if (clientGone) { done = true; return; }
+        if (stalled && attempt < MAX_ATTEMPTS) {
+          log(`${tag} → ${stalledNote} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
+          await sleep(1000 * attempt);
+          continue; // nothing was sent to the client, so it is safe to retry
+        }
         done = true;
-        log(`${tag} → aggregation error: ${e.message}`);
-        return sendJson(res, 502, { error: { message: `upstream error: ${e.message}`, type: "api_error" } });
+        const msg = stalled ? `${stalledNote}; please retry` : `upstream error: ${e.message}`;
+        log(`${tag} → aggregation error: ${msg}`);
+        return sendJson(res, 502, { error: { message: msg, type: "api_error" } });
       }
       if (!json) {
         if (attempt < MAX_ATTEMPTS) {
@@ -1450,7 +1608,27 @@ async function handleChatCompletions(req, res, rawBody) {
     }
 
     if (!upstreamBody.stream) {
-      const text = await up.text().catch(() => "");
+      let paidStalled = false;
+      const idle = idleWatchdog(() => {
+        paidStalled = true;
+        upAc.abort();
+      });
+      let text;
+      try {
+        text = await readBodyText(up, () => idle.kick());
+        idle.end();
+      } catch (e) {
+        idle.end();
+        if (clientGone) { done = true; return; }
+        if (paidStalled && attempt < MAX_ATTEMPTS) {
+          log(`${tag} → ${stalledNote} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
+          await sleep(1000 * attempt);
+          continue;
+        }
+        done = true;
+        const msg = paidStalled ? `${stalledNote}; please retry` : `upstream stream error: ${e.message}`;
+        return sendJson(res, 502, { error: { message: msg, type: "api_error" } });
+      }
       done = true;
       res.writeHead(up.status, headers);
       res.end(text);
@@ -1469,8 +1647,14 @@ async function handleChatCompletions(req, res, rawBody) {
     let flushed = false;
     let bytes = 0;
     let pending = "";
+    const idle = idleWatchdog(() => {
+      stalled = true;
+      upAc.abort();
+    });
+    idle.kick();
     try {
       for await (const chunk of up.body) {
+        idle.kick();
         bytes += chunk.length;
         if (flushed) {
           res.write(chunk);
@@ -1486,15 +1670,26 @@ async function handleChatCompletions(req, res, rawBody) {
           flushed = true;
         }
       }
+      idle.end();
     } catch (e) {
-      if (ac.signal.aborted) {
+      idle.end();
+      if (stalled) {
+        log(`${tag} → ${stalledNote}`);
+        if (flushed) {
+          done = true;
+          res.end(); // client saw data already; end the SSE stream so it notices instead of hanging
+          return;
+        }
+        // nothing reached the client yet — fall through to the empty-stream retry below
+      } else if (ac.signal.aborted) {
         done = true;
         return;
-      }
-      log(`${tag} → stream read error: ${e.message}`);
-      if (!flushed) {
-        done = true;
-        return sendJson(res, 502, { error: { message: `upstream stream error: ${e.message}`, type: "api_error" } });
+      } else {
+        log(`${tag} → stream read error: ${e.message}`);
+        if (!flushed) {
+          done = true;
+          return sendJson(res, 502, { error: { message: `upstream stream error: ${e.message}`, type: "api_error" } });
+        }
       }
     }
     if (!flushed) {

@@ -258,6 +258,7 @@ Model    : big-pickle           (any id from GET /v1/models, e.g. the *-free one
 | `429 rate_limit_error` on every `claude-*` request, but plain `claude` works | This is Anthropic's response when the request does not look like Claude Code. The proxy injects the required identity block and `claude-code-20250219` beta; a 429 here means an outdated proxy build, or genuinely bursty traffic — wait a minute and retry |
 | `429` only occasionally under rapid testing | Anthropic's OAuth limiter is tighter than the API-key one. Space out parallel test runs |
 | Requests hang, then `500`/`503` | Zen's free endpoint does this occasionally; the proxy retries three times. Retry the prompt before debugging the proxy. |
+| Client reports `stream idle timeout` (pi-ai: `... after 300000ms`) | Zen silently stopped sending bytes on an otherwise-open stream, and the retry then also stalled. The proxy now aborts an upstream that goes quiet for `ZEN_IDLE_TIMEOUT_MS` (45 s by default) and retries, so a single stall costs ~45-60 s instead of 5 min. If retries exhaust, you get a clean `502 "upstream stalled"` — just retry the prompt. Make sure you run this proxy version, not an older one. |
 | Image prompts fail | Free Zen rejects images. Leave `IMAGES=strip` (the default); the proxy replaces them with a text placeholder. |
 | `claude-ox` or `zen-proxy` not found | `bin/` is not on your `PATH`, or (macOS/Linux) the scripts are not executable — run `chmod +x bin/*.sh`. |
 | Proxy died after closing the terminal | You started it with `node proxy.js` in the foreground. Use the background launcher, or run it under a service manager. |
@@ -281,6 +282,7 @@ All via environment variables; defaults in brackets.
 | `CLAUDE_CREDENTIALS` | OAuth session file `[~/.claude/.credentials.json]` — the one the `claude` CLI writes |
 | `CLAUDE_API_URL` | Upstream Messages endpoint `[https://api.anthropic.com/v1/messages]` |
 | `CLAUDE_USER_AGENT` | User-Agent sent to Anthropic `[claude-cli/2.1.311 (external, cli)]`; bump it if Anthropic starts rejecting OAuth requests from old builds |
+| `ZEN_IDLE_TIMEOUT_MS` | Abort an upstream that stops sending bytes and treat it as a retryable failure `[45000]` |
 | `DEBUG` | `1` dumps every request/response JSON to `<tmpdir>/zen-proxy/` |
 
 ## Tests
