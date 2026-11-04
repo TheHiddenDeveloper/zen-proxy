@@ -31,7 +31,9 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "node proxy.js",
-    "test": "node test/run.mjs"
+    "start": "bun proxy.js",
+    "start:node": "node proxy.js",
+    "test": "bun test/run.mjs",
+    "test:node": "node test/run.mjs"
   }
 }

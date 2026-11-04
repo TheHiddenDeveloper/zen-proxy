@@ -21,9 +21,9 @@
  *   The /v1 prefix is optional on every route, and CORS is open for browser-based clients.
  *
  * Since 2026-09-16 Zen's free tier only serves requests that look like they came from an OpenCode
- * agent session. As of OpenCode 2.0 (re-verified 2026-10-15 by capturing OpenCode's own traffic) the
- * gate is exactly three things, and it checks all of them:
- *   1. the path is `/inference/v1/chat/completions` — the old `/zen/v1/...` now always 403s;
+ * agent session. As of OpenCode 2.1 (re-verified 2026-11-03 by capturing OpenCode's own traffic) the
+ * gate requires all of the following:
+ *   1. the path is `/inference/v1/chat/completions` (the older `/zen/v1/...` always 403s);
  *   2. the request carries BOTH `x-opencode-session-id` and `x-opencode-session` (plus the anonymous
  *      key `Bearer public` and `content-type: application/json`); either session header alone fails.
  *      The session id must be a valid OpenCode 2.0 *descending* id — its 12-bit counter field (the
@@ -31,11 +31,21 @@
  *   3. the body's `tools` array contains a valid `read` tool (non-empty `parameters.properties`), and
  *      every tool whose name collides with a known OpenCode tool (read/shell/edit/glob/grep/write/
  *      question/skill/subagent/webfetch/websearch/execute/bash) also has a non-empty schema. Extra
- *      tools with unknown names are ignored, so third-party clients can still send their own.
- * Third-party clients send none of that and get a 403 FreeTierError instead. This proxy synthesizes
- * the required shape for free models: it injects the headers, repairs/normalizes the tool
- * declarations, forces streaming, and re-joins the SSE response into a single JSON reply when the
- * caller asked for a non-streaming answer.
+ *      tools with unknown names are ignored, so third-party clients can still send their own;
+ *   4. the session id's first 9 hex chars are a *descending timestamp*: they must decode to a time
+ *      close to now. Randomly invented ids, or ids minted more than a few minutes ago, are rejected
+ *      with the same 429 even though their format is perfect. Each session also has its own free
+ *      quota, so a long-lived session eventually exhausts it and a fresh one must be minted;
+ *   5. the system prompt contains an OpenCode `<env>` block with a `Working directory:` line.
+ *      Without it the endpoint answers 429 FreeUsageLimitError ("free usage limit reached") even
+ *      though nothing is actually rate limited;
+ *   6. the request comes from the Bun runtime. Zen fingerprints the TLS client: Node's fetch
+ *      (OpenSSL) and curl get the same 429, while Bun is served. Free models therefore need
+ *      `bun proxy.js`; plain `node proxy.js` still works with UPSTREAM_API_KEY or another upstream.
+ * Third-party clients send none of that and get a 403 FreeTierError or the misleading 429. This
+ * proxy synthesizes the required shape for free models: it injects the headers and the `<env>`
+ * block, repairs/normalizes the tool declarations, forces streaming, and re-joins the SSE response
+ * into a single JSON reply when the caller asked for a non-streaming answer.
  * A real Zen key (UPSTREAM_API_KEY) is used verbatim when set; otherwise `Bearer public` is sent.
  * Images are replaced with a text placeholder because the free endpoint returns 503 for image
  * input (IMAGES=forward to try anyway).
@@ -177,7 +187,7 @@ const genId = (prefix) => `${prefix}_${crypto.randomBytes(12).toString("hex")}`;
 //
 // Since 2026-09-16 Zen's free tier rejects any request that doesn't look like an OpenCode agent
 // session (403 FreeTierError). For OpenCode 2.0 "looks like OpenCode" means: the anonymous key
-// `Bearer public`, a *gate-valid* OpenCode 2.0 `ses_` id (a descending id, last three hex chars
+// `Bearer public`, a *gate-valid* OpenCode 2.x `ses_` id (a fresh descending id, last three hex chars
 // >= 0xfc0) carried in BOTH the x-opencode-session-id and x-opencode-session headers, and a body
 // whose `tools` include a valid `read` tool (every tool sharing a known OpenCode name must have a
 // non-empty schema too). Clients like deepseek-harness / pi-ai send their own session ids, keys and
@@ -207,32 +217,56 @@ const CANONICAL_READ_TOOL = {
 const SESSION_RE = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-// OpenCode 2.0 session ids are *descending* identifiers:
-//     value = ~(BigInt(Date.now()) * 4096n + counter)     // counter starts at 1 each millisecond
-//     id    = "ses_" + hex(value & 0xffffffffffff) + 14 random base62 chars
-// Zen's free-tier gate validates exactly that shape: the 12-bit counter field, decoded as a
-// descending id, must be <= 63 — equivalently the last three hex chars must be >= 0xfc0.
-// Ascending ids (OpenCode 1.x) and arbitrary 12-hex ids (including every id this proxy used to
-// invent) are rejected with 403. The timestamp itself is never checked; only the counter matters.
+// OpenCode 2.x session ids are *descending* identifiers:
+//     high  = EPOCH - Date.now()          // 9 hex chars; EPOCH is a constant in the client
+//     low   = counter                     // 3 hex chars; the gate wants >= 0xfc0
+//     id    = "ses_" + high + low + 14 random base62 chars
+// Re-verified 2026-11-03 against live traffic. EPOCH below was measured from ids minted by
+// OpenCode 2.1.4 on this machine; being a few seconds off is harmless because the gate only
+// checks that the decoded time is recent. Ids whose high part is random (what this proxy used
+// to invent) decode to 1970 and are rejected with 429, and so are ids older than the gate's
+// freshness window. Each session also gets its own free quota, so stale sessions keep 429ing
+// until a freshly minted id is used.
+const SESSION_EPOCH = 1855425956000;
+const SESSION_COUNTER = 0xffe; // >= 0xfc0: an ordinary descending-id counter
+const SESSION_MAX_AGE_MS = 10 * 60 * 1000;
+
 function gateAcceptsSession(id) {
   return typeof id === "string" && SESSION_RE.test(id) && parseInt(id.slice(13, 16), 16) >= 0xfc0;
 }
 
-// Builds a gate-valid OpenCode 2.0 (descending) session id. `seed` makes it deterministic so one
-// conversation keeps a single session — and Zen's prompt-cache affinity — across requests. The
-// encoded timestamp is irrelevant to the gate, so it is derived from the seed rather than the clock.
-function canonicalSessionId(seed) {
-  // Reuse a genuine, gate-valid OpenCode session so affinity carries through a relay.
-  if (gateAcceptsSession(seed)) return seed;
-  const h = crypto.createHash("sha256").update(String(seed)).digest();
-  const timeMs = Number(h.readUIntBE(0, 5)); // 40 bits — arbitrary but stable
-  const counter = (h[5] % 63) + 1; // 1..63: the only range the gate accepts
-  const value = ~(BigInt(timeMs) * 0x1000n + BigInt(counter));
-  let hex = "";
-  for (let i = 0; i < 6; i++) hex += Number((value >> BigInt(40 - 8 * i)) & 0xffn).toString(16).padStart(2, "0");
+// Milliseconds since the given id was minted, or Infinity when it is not a well-formed id.
+function sessionAgeMs(id) {
+  if (!gateAcceptsSession(id)) return Infinity;
+  return SESSION_EPOCH - parseInt(id.slice(4, 13), 16);
+}
+
+function isFreshSession(id) {
+  const age = sessionAgeMs(id);
+  return age > -60_000 && age < SESSION_MAX_AGE_MS;
+}
+
+function mintSessionId() {
+  const high = Math.max(0, SESSION_EPOCH - Date.now()).toString(16).padStart(9, "0").slice(-9);
+  const bytes = crypto.randomBytes(14);
   let suffix = "";
-  for (let i = 0; i < 14; i++) suffix += BASE62[h[6 + i] % 62];
-  return "ses_" + hex + suffix;
+  for (let i = 0; i < 14; i++) suffix += BASE62[bytes[i] % 62];
+  return `ses_${high}${SESSION_COUNTER.toString(16)}${suffix}`;
+}
+
+// Session ids are cached per conversation so prompt-cache affinity survives across requests, but
+// re-minted once they reach the freshness limit (which also refreshes the session's free quota).
+const sessionCache = new Map();
+
+function canonicalSessionId(seed) {
+  const key = String(seed);
+  const cached = sessionCache.get(key);
+  if (cached && Date.now() - cached.at < SESSION_MAX_AGE_MS) return cached.id;
+  // Reuse a genuine, still-fresh OpenCode session so affinity carries through a relay.
+  const id = isFreshSession(seed) ? seed : mintSessionId();
+  if (sessionCache.size > 256) sessionCache.clear();
+  sessionCache.set(key, { id, at: Date.now() });
+  return id;
 }
 
 function projectId(seed) {
@@ -303,9 +337,39 @@ function toolHasSchema(tool) {
   return !!(p && p.type === "object" && p.properties && Object.keys(p.properties).length > 0);
 }
 
+// Zen's free tier only grants quota to requests whose system prompt carries OpenCode's `<env>`
+// block. A prompt without it gets 429 FreeUsageLimitError regardless of the account's real usage.
+// The check is cheap: it looks for `<env>` plus a `Working directory:` line, so any plausible
+// session directory satisfies it. Clients that already send one (OpenCode itself, or a relay) are
+// left untouched.
+const AGENT_ENV = () => {
+  let cwd = ".";
+  try {
+    cwd = process.cwd();
+  } catch {}
+  return `<env>\n  Working directory: ${cwd}\n  Platform: ${process.platform}\n</env>`;
+};
+
+function withAgentEnv(messages) {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const hasEnv = (m) => {
+    const c = m && (typeof m.content === "string" ? m.content : JSON.stringify(m.content || ""));
+    return /<env>[\s\S]*Working directory:/i.test(c);
+  };
+  const i = list.findIndex((m) => m && (m.role === "system" || m.role === "developer"));
+  if (i === -1) return [{ role: "system", content: AGENT_ENV() }, ...list];
+  if (hasEnv(list[i])) return list;
+  const m = list[i];
+  if (typeof m.content === "string") list[i] = { ...m, content: `${m.content}\n\n${AGENT_ENV()}` };
+  else if (Array.isArray(m.content)) list[i] = { ...m, content: [...m.content, { type: "text", text: AGENT_ENV() }] };
+  else list[i] = { ...m, content: AGENT_ENV() };
+  return list;
+}
+
 function ensureAgentShape(body) {
   const out = { ...body, stream: true };
   out.stream_options = { ...(out.stream_options || {}), include_usage: true };
+  out.messages = withAgentEnv(out.messages);
 
   const tools = Array.isArray(out.tools) ? out.tools.slice() : [];
   const readIdx = tools.findIndex((t) => t && t.function && t.function.name === "read");
@@ -1028,10 +1092,15 @@ async function fetchUpstream(upstreamBody, signal, tag, ids, req) {
   for (let attempt = 1; ; attempt++) {
     const up = await fetch(CONFIG.upstreamUrl, { method: "POST", headers: upstreamHeaders(currentIds, currentReq), body: JSON.stringify(upstreamBody), signal });
     if (up.ok || !RETRYABLE.has(up.status) || attempt === MAX_ATTEMPTS) return up;
-    const text = await up.text().catch(() => "");
+    const text = await up.clone().text().catch(() => "");
+    const freeLimit = /FreeUsageLimitError/i.test(text);
+    // Without Bun, Zen rejects every anonymous request with FreeUsageLimitError no matter how the
+    // session is minted, so retrying only wastes time. With Bun, that error means the current
+    // session's quota is spent; a freshly minted session gets its own quota and usually succeeds.
+    if (freeLimit && typeof Bun === "undefined" && !CONFIG.upstreamApiKey) return up;
     log(`${tag} → upstream ${up.status} ${text.slice(0, 160)} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
-    // On 429/free-usage limits, regenerate a fresh gate-valid session/id to bypass per-session throttles
-    if (up.status === 429 || /FreeUsageLimitError|free usage limit|rate.?limit/i.test(text)) {
+    // Regenerate a fresh gate-valid session/id to bypass per-session throttles and quotas.
+    if (up.status === 429 || freeLimit || /rate.?limit/i.test(text)) {
       try {
         currentIds = freshIds();
         log(`${tag} → regenerated session ${currentIds.session} due to rate/usage limit`);
@@ -1085,7 +1154,8 @@ async function handleMessages(req, res, rawBody) {
 
     if (!up.ok) {
       const text = await up.text().catch(() => "");
-      if ((up.status === 429 || /FreeUsageLimitError|free usage limit|rate.?limit/i.test(text)) && attempt < MAX_ATTEMPTS) {
+      const deterministicFreeBlock = /FreeUsageLimitError/i.test(text) && typeof Bun === "undefined" && !CONFIG.upstreamApiKey;
+      if (!deterministicFreeBlock && (up.status === 429 || /FreeUsageLimitError|rate.?limit/i.test(text)) && attempt < MAX_ATTEMPTS) {
         try {
           currentIds = freshIds();
           log(`${tag} → regenerated session ${currentIds.session} due to ${up.status} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
@@ -1326,10 +1396,13 @@ async function handleChatCompletions(req, res, rawBody) {
     }
     const ct = up.headers.get("content-type") || "application/json";
     const headers = { ...CORS, "content-type": ct, "cache-control": "no-cache", "x-accel-buffering": "no" };
+    const retryAfter = up.headers.get("retry-after");
+    if (retryAfter) headers["retry-after"] = retryAfter;
 
     if (!up.ok) {
       const text = await up.text().catch(() => "");
-      if ((up.status === 429 || /FreeUsageLimitError|free usage limit|rate.?limit/i.test(text)) && attempt < MAX_ATTEMPTS) {
+      const deterministicFreeBlock = /FreeUsageLimitError/i.test(text) && typeof Bun === "undefined" && !CONFIG.upstreamApiKey;
+      if (!deterministicFreeBlock && (up.status === 429 || /FreeUsageLimitError|rate.?limit/i.test(text)) && attempt < MAX_ATTEMPTS) {
         try {
           currentIds = freshIds();
           currentForwarded = upstreamHeaders(currentIds, req);
@@ -1520,9 +1593,14 @@ server.on("error", (e) => {
 });
 
 server.listen(CONFIG.port, CONFIG.host, () => {
-  process.title = "zen-proxy (Ox Alpha)"; // console window title on Windows
+  process.title = "zen-proxy"; // console window title on Windows
   log(`zen-proxy listening on http://${CONFIG.host}:${CONFIG.port}`);
   log(`  upstream : ${CONFIG.upstreamUrl}`);
-  log(`  model    : ${CONFIG.alias} -> ${CONFIG.upstreamModel}${CONFIG.upstreamApiKey ? " (with API key)" : " (no auth header)"}`);
+  log(`  model    : ${CONFIG.alias} -> ${CONFIG.upstreamModel}${CONFIG.upstreamApiKey ? " (with API key)" : " (anonymous Bearer public)"}`);
   log(`  images   : ${CONFIG.images}${CONFIG.reasoningEffort ? `, reasoning_effort=${CONFIG.reasoningEffort}` : ""}${CONFIG.debug ? `, debug dumps in ${DEBUG_DIR}` : ""}`);
+  if (typeof Bun === "undefined" && !CONFIG.upstreamApiKey) {
+    log("  WARNING  : running under Node. Zen's free tier only serves Bun's TLS fingerprint now,");
+    log("             so free-model requests will fail with 429 FreeUsageLimitError.");
+    log("             Start the proxy with `bun proxy.js` (or set UPSTREAM_API_KEY for a real key).");
+  }
 });

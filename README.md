@@ -8,21 +8,32 @@ Code** and from **any OpenAI-compatible client** (deepseek-harness, Cursor, Cont
 proxy serves every model that subscription includes, to any client that speaks the Anthropic
 Messages API — no extra key, no second process.
 
-One file, zero dependencies, Node 18+.
+One file, zero dependencies. **Bun 1.2+ is required for Zen's free models** (Zen only serves
+Bun's TLS fingerprint); plain Node is fine for paid keys and other upstreams.
 
 ## The problem
 
-Zen's free models are served at `https://opencode.ai/zen/v1/chat/completions` and accept the
+Zen's free models are served at `https://opencode.ai/inference/v1/chat/completions` and accept the
 **anonymous key** `Bearer public` — no real API key needed. The catch is that since September 2026
-the free tier only serves requests that look like they come from an OpenCode agent session: the
-`opencode/x.y.z` User-Agent, a canonical `ses_*` session id with the `x-opencode-*` correlation
-headers, and an agent-shaped body (streaming + usage + the core `bash`/`edit`/`glob`/`grep`/`read`
-tools). Every third-party client — pi-ai, the OpenAI SDK, LiteLLM, claude-code-router, … — sends
-none of that and gets a `403 FreeTierError`. So the proxy
-re-synthesizes the full OpenCode request shape for free models: it sets `Authorization: Bearer
-public`, injects the session headers and any missing core tools, forces the request streaming, and
-re-joins the SSE response back into a single JSON reply when you asked for a non-streaming answer.
-A real Zen key takes over automatically if you set `UPSTREAM_API_KEY`.
+the free tier only serves requests that look like they come from an OpenCode agent session. As of
+OpenCode 2.1 that means all of the following, and it checks every one (`429
+FreeUsageLimitError` is what you get when any of them is missing):
+
+- the `opencode/x.y.z` User-Agent, a canonical `ses_*` session id with the `x-opencode-*`
+  correlation headers, and an agent-shaped body (streaming + usage + the core tools);
+- a session id minted *recently* — the id encodes a descending timestamp, so stale or invented
+  ids are rejected, and each session keeps its own free-quota budget;
+- an `<env>` block with a `Working directory:` line in the system prompt;
+- a Bun TLS fingerprint. Node's `fetch` and `curl` are refused outright (`429`) even with
+  everything else perfect, which is why the proxy must run under Bun for free models.
+
+Every third-party client — pi-ai, the OpenAI SDK, LiteLLM, claude-code-router, … — sends none of
+that, so the proxy re-synthesizes the full OpenCode request shape for free models: it sets
+`Authorization: Bearer public`, mints fresh, gate-valid session ids (rotating them automatically
+when a session's quota runs out), injects the session headers, the `<env>` block and any missing
+core tools, forces the request streaming, and re-joins the SSE response back into a single JSON
+reply when you asked for a non-streaming answer. A real Zen key takes over automatically if you
+set `UPSTREAM_API_KEY` (and then neither the shape nor Bun is needed).
 
 Claude Code has a second problem: it only speaks the Anthropic Messages API, and Zen serves these
 models only in OpenAI chat-completions format.
@@ -55,8 +66,14 @@ The `/v1` prefix is optional and CORS is open, so browser-based clients work too
 
 ### Requirements
 
-- **Node.js 18 or newer** (`node --version` to check) — that's the only thing you need to install.
+- **Bun 1.2 or newer** ([bun.sh](https://bun.sh)) for Zen's free models — Zen serves free-tier
+  requests only when the TLS fingerprint belongs to Bun. `bun --version` to check. Windows:
+  `powershell -c "irm bun.sh/install.ps1 | iex"`, macOS: `brew install bun`, or
+  `npm install -g bun`.
 - Outbound HTTPS access to `opencode.ai`. No API key, account, or subscription.
+- Optional: **Node.js 18+** only if you want `node proxy.js` for a paid `UPSTREAM_API_KEY` or a
+  third-party upstream; the launchers fall back to Node automatically when Bun is missing and
+  warn that free models need Bun.
 - Optional: **Claude Code** if you want the Anthropic `/v1/messages` route; any OpenAI-compatible
   client works without it.
 
@@ -77,7 +94,9 @@ No git? Download the ZIP from the repository page and unpack it. Keep `proxy.js`
 Foreground, easiest to watch (Ctrl+C stops it):
 
 ```bash
-node proxy.js            # http://127.0.0.1:4040
+bun proxy.js              # http://127.0.0.1:4040   (required for Zen free models)
+npm start                 # same thing via package.json
+node proxy.js             # works only for paid keys / other upstreams — see above
 ```
 
 Or use the launchers, which start the proxy in the background only if it is not already running:
@@ -208,10 +227,9 @@ then merge [`examples/deepseek-harness.settings.yaml`](examples/deepseek-harness
 into your profile (`~/.dsh/profiles/<profile>/cordis.patch.yml` on current builds, otherwise
 `~/.dsh/settings.yaml`). It registers an `opencode` provider (`api: openai-completions`, base URL
 `http://127.0.0.1:4040/v1`, placeholder key in `headers`, the `compat` switches Zen needs) and the
-`claude` provider from the section above, and lists every free model Zen serves right now — Big
-Pickle, JEV 1.13, DeepSeek V4 Flash, Muse Spark 1.3/1.2, Mimo V2.5, Ling 3.0 Flash, Nemotron 3/3.5
-(the current `*-free` set; `GET /v1/models` shows what's live, and Ox Alpha `x-preview-f-free` has
-rotated out). Switch models by changing `agent-default-model` or in **Settings → Models**. Or add
+`claude` provider from the section above, and lists every free model Zen serves right now —
+currently Big Pickle, DeepSeek V4.1 Flash, GLM 5.3 Flash, Nemotron 3.5 Super/Lightning, Mimo v2.6,
+Flint-40b, Beam and Crouton Alpha (the lineup rotates; `GET /v1/models` shows what's live). Switch models by changing `agent-default-model` or in **Settings → Models**. Or add
 the provider by hand with base URL `http://127.0.0.1:4040/v1`, protocol `openai-completions`, any
 placeholder key. Verified with deepseek-harness 0.1.1-rc.2, including the headless profile and a
 Claude subscription turn with tool calls.
@@ -230,6 +248,9 @@ Model    : big-pickle           (any id from GET /v1/models, e.g. the *-free one
 |---|---|
 | `EADDRINUSE` / port 4040 busy | Something else (often an older proxy) owns the port. Stop it or start with `PROXY_PORT=4050 node proxy.js` and use that port everywhere. |
 | `403 FreeTierError` from Zen | The emulated OpenCode session shape is stale. First update the repo (`git pull`); if it persists, the `opencode/x.y.z` token in the proxy's User-Agent needs bumping to a current release. |
+| `429 FreeUsageLimitError` on every request, and you started the proxy with `node` | Zen refuses non-Bun TLS fingerprints on the free tier. Run it with `bun proxy.js` instead (the proxy warns about this at startup). |
+| `429 FreeUsageLimitError` under Bun after a long conversation | Zen gives every session its own free quota. The proxy mints a fresh session automatically when this happens (watch for `regenerated session` in the log); if it ever gives up, restart the proxy. |
+| `429 FreeUsageLimitError` even though nothing is really rate limited | Free-model requests need all four things at once: a gate-valid recent session id, the `<env>` block, OpenCode-shaped tools and the **Bun** runtime. Update the repo and start with `bun proxy.js`. |
 | CORS error or connection refused in a browser client | CORS is open on the proxy. Use the URL exactly as shown (`http://127.0.0.1:4040`, not `https`); the proxy binds IPv4 only, so `localhost` fails on machines that resolve it to `::1`. |
 | `401` from your client before any request | Most clients refuse to start with an empty key. Use any placeholder such as `zen-proxy` or `public`. |
 | `claude_route_requires_messages_api` | A client is POSTing a `claude-*` model to `/v1/chat/completions`. Those models only exist on the Anthropic Messages route — configure the client with `api: anthropic-messages` and base URL `http://127.0.0.1:4040` (no `/v1`) |
@@ -249,7 +270,7 @@ All via environment variables; defaults in brackets.
 | Variable | Meaning |
 |---|---|
 | `PROXY_HOST` / `PROXY_PORT` | Bind address `[127.0.0.1]` / port `[4040]` |
-| `UPSTREAM_URL` | OpenAI-compatible endpoint `[https://opencode.ai/zen/v1/chat/completions]` |
+| `UPSTREAM_URL` | OpenAI-compatible endpoint `[https://opencode.ai/inference/v1/chat/completions]` |
 | `UPSTREAM_MODEL` | Model that `ox-alpha` maps to `[big-pickle]` — point it at any other free Zen model when the lineup changes. `claude-*` ids do **not** land here; they take the Claude Pro route |
 | `UPSTREAM_API_KEY` | Leave empty for Zen's free models (`Bearer public` is sent); set it to use a paid Zen key through the same proxy |
 | `MODEL_ALIAS` | Name Claude Code uses for the Zen route `[ox-alpha]` |
@@ -265,7 +286,7 @@ All via environment variables; defaults in brackets.
 ## Tests
 
 ```bash
-npm test
+npm test        # runs `bun test/run.mjs`; node test/run.mjs if Bun is missing
 ```
 
 Starts the proxy on port 4041 and runs two live suites against Zen (network required): the
@@ -283,10 +304,11 @@ stripped, `developer` role, `max_completion_tokens`, streaming, tools, CORS).
 - Stealth previews are temporary: the provider can rename, rate-limit, or withdraw the model at
   any time, and your prompts go to an anonymous third party. Don't send secrets or code you
   can't share.
-- Zen's free tier only serves requests shaped like an OpenCode agent session; the proxy synthesizes
-  that shape (session headers, core tools, streaming), which depends on details Zen may change
-  again. If you hit `403 FreeTierError`, the opencode version token in the emulated User-Agent may
-  need bumping to match current `opencode` releases.
+- Zen's free tier serves only requests shaped like a current OpenCode session **made from the Bun
+  runtime**; the proxy synthesizes that shape (fresh gate-valid session ids, headers, `<env>`
+  block, core tools, streaming), which depends on details Zen may change again. If free requests
+  start answering `429 FreeUsageLimitError` on every call, run the proxy with an updated build
+  under Bun — or set a paid `UPSTREAM_API_KEY`, which needs neither the shape nor Bun.
 
 ## Why not just use OpenRouter?
 

@@ -10,7 +10,11 @@ ZEN_PROXY_JS="${ZEN_PROXY_JS:-$(cd "$(dirname "$0")/.." && pwd)/proxy.js}"
 LOG="${ZEN_PROXY_LOG:-${TMPDIR:-/tmp}/zen-proxy.log}"
 PIDFILE="${TMPDIR:-/tmp}/zen-proxy.pid"
 
-listening() { node -e "require('net').connect($PROXY_PORT,'127.0.0.1').once('connect',()=>process.exit(0)).once('error',()=>process.exit(1))" 2>/dev/null; }
+# Zen's free tier now only serves Bun's TLS fingerprint, so prefer Bun when it is installed.
+RUNTIME=node
+if command -v bun >/dev/null 2>&1; then RUNTIME=bun; fi
+
+listening() { "$RUNTIME" -e "require('net').connect($PROXY_PORT,'127.0.0.1').once('connect',()=>process.exit(0)).once('error',()=>process.exit(1))" 2>/dev/null; }
 
 if [ "$1" = "stop" ]; then
   if [ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null; then echo "[zen-proxy] stopped"; else pkill -f "$ZEN_PROXY_JS" 2>/dev/null && echo "[zen-proxy] stopped" || echo "[zen-proxy] not running"; fi
@@ -18,8 +22,9 @@ if [ "$1" = "stop" ]; then
 fi
 
 if listening; then echo "[zen-proxy] already running on http://127.0.0.1:$PROXY_PORT"; exit 0; fi
-echo "[zen-proxy] starting on http://127.0.0.1:$PROXY_PORT (log: $LOG) ..."
-nohup node "$ZEN_PROXY_JS" >"$LOG" 2>&1 &
+echo "[zen-proxy] starting on http://127.0.0.1:$PROXY_PORT with $RUNTIME (log: $LOG) ..."
+if [ "$RUNTIME" = "node" ]; then echo "[zen-proxy] note: Bun is not installed; free models need Bun (https://bun.sh)." >&2; fi
+nohup "$RUNTIME" "$ZEN_PROXY_JS" >"$LOG" 2>&1 &
 echo $! >"$PIDFILE"
 i=0
 while [ $i -lt 40 ]; do

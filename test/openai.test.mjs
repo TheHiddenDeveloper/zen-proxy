@@ -21,7 +21,13 @@ async function fetchRetry(url, init, tries = 3) {
   const j = await r.json();
   const ids = (j.data || []).map((m) => m.id);
   ok(r.status === 200 && ids.includes("big-pickle") && ids.includes("ox-alpha"), "GET /v1/models (placeholder key stripped)", `count=${ids.length} ids=${ids.slice(0, 5).join(",")}…`);
-  ok(!ids.includes("claude-opus-5"), "paid models filtered out by default");
+  // Everything Zen charges for must be filtered out. The claude-* ids are a deliberate exception:
+  // they come from the local Claude Pro OAuth catalogue (see /health), not from Zen's paid list.
+  const health = await fetch(`${BASE}`).then((x) => x.json()).catch(() => ({ claude: false }));
+  const localClaude = !!(health && health.claude && health.claude.route);
+  const isFreeLike = (id) => /-free$/.test(id) || id === "big-pickle" || id === "ox-alpha";
+  const paid = ids.filter((id) => !isFreeLike(id) && !(localClaude && id.startsWith("claude-")));
+  ok(paid.length === 0, "paid models filtered out by default", paid.length ? `leaked=${paid.join(",")}` : "");
 }
 
 {

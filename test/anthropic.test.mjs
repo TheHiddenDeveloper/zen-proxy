@@ -102,8 +102,16 @@ let toolUse;
 }
 
 {
-  const { status, json } = await msg({ model: "ox-alpha", max_tokens: 64, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }, { type: "text", text: "If you cannot see an image, reply exactly: no-image" }] }] });
-  const t = json?.content?.find((b) => b.type === "text")?.text;
+  // The model sometimes spends the whole budget on reasoning before saying anything; retry until
+  // it actually answers.
+  let t = "", status = 0;
+  for (let i = 0; i < 3; i++) {
+    const r = await msg({ model: "ox-alpha", max_tokens: 128, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }, { type: "text", text: "If you cannot see an image, reply exactly: no-image" }] }] });
+    status = r.status;
+    t = r.json?.content?.find((b) => b.type === "text")?.text || "";
+    if (/no-image/i.test(t)) break;
+    await new Promise((res) => setTimeout(res, 1500));
+  }
   ok(status === 200 && /no-image/i.test(t || ""), "image block stripped to placeholder", `status=${status} text=${JSON.stringify(t)}`);
 }
 
