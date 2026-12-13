@@ -17,6 +17,8 @@ const os = require("os");
 
 const PORT = Number(process.env.BRIDGE_PORT || 4041);
 const HOST = process.env.BRIDGE_HOST || "127.0.0.1";
+// How long to wait for a single `opencode run` before killing it.
+const TIMEOUT_MS = Number(process.env.BRIDGE_TIMEOUT_MS || 5 * 60 * 1000);
 
 // Find OpenCode executable
 const OPENCODE_EXE = process.env.OPENCODE_EXE || 
@@ -82,6 +84,41 @@ function messagesToPrompt(messages) {
   return parts.join("\n\n");
 }
 
+// opencode's JSON output can be plain event lines, or events wrapped in an
+// array / an "input_text" part (seen on the error path). Yield every event.
+function* eachEvent(text) {
+  for (const line of String(text).split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    let parsed;
+    try { parsed = JSON.parse(t); } catch { continue; }
+    const stack = [parsed];
+    while (stack.length) {
+      const evt = stack.shift();
+      if (!evt || typeof evt !== "object") continue;
+      if (Array.isArray(evt)) { stack.unshift(...evt); continue; }
+      if (evt.type === "input_text" && typeof evt.text === "string") {
+        stack.unshift(...eachEvent(evt.text));
+        continue;
+      }
+      yield evt;
+    }
+  }
+}
+
+// Pull the real reason out of opencode's stdout error events.
+function extractError(stdout) {
+  for (const evt of eachEvent(stdout)) {
+    if (evt.type === "error" && evt.error) {
+      const err = new Error(evt.error.message || "OpenCode error");
+      err.status = evt.error.status || 502;
+      err.type = evt.error.type || "api_error";
+      return err;
+    }
+  }
+  return null;
+}
+
 // Run opencode and collect response
 async function runOpenCode(model, prompt, stream) {
   return new Promise((resolve, reject) => {
@@ -90,61 +127,68 @@ async function runOpenCode(model, prompt, stream) {
       "--model", `opencode/${model}`,
       "--format", "json",
       "--auto",
-      prompt
     ];
     
-    log(`Spawning: opencode ${args.slice(0, 3).join(" ")} ... "${prompt.slice(0, 50)}..."`);
+    log(`Spawning: opencode ${args.join(" ")} ... "${prompt.slice(0, 50)}..."`);
     
+    // Pass the prompt on stdin, not as an argv entry: Windows caps a command
+    // line at ~32K characters, so long conversations fail with ENAMETOOLONG.
     const proc = spawn(OPENCODE_EXE, args, {
       cwd: process.cwd(),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
     
     let stdout = "";
     let stderr = "";
+    let timer = null;
     
     proc.stdout.on("data", (data) => { stdout += data.toString(); });
     proc.stderr.on("data", (data) => { stderr += data.toString(); });
+    proc.stdin.on("error", () => {}); // ignore EPIPE if the process exits early
+    proc.stdin.end(prompt);
     
     proc.on("close", (code) => {
+      clearTimeout(timer);
       if (code !== 0) {
+        const err = extractError(stdout) || extractError(stderr);
+        if (err) {
+          log(`OpenCode error: ${err.message}`);
+          reject(err);
+          return;
+        }
         log(`OpenCode exited with code ${code}: ${stderr.slice(0, 200)}`);
         reject(new Error(`OpenCode failed: ${stderr || "exit code " + code}`));
         return;
       }
       
-      // Parse the JSON lines output
-      const lines = stdout.trim().split("\n");
+      // Parse the JSON event output
       let text = "";
       let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
       
-      for (const line of lines) {
-        try {
-          const evt = JSON.parse(line);
-          if (evt.type === "text" && evt.part?.text) {
-            text += evt.part.text;
-          }
-          if (evt.type === "step_finish" && evt.part?.tokens) {
-            usage.prompt_tokens = evt.part.tokens.input || 0;
-            usage.completion_tokens = evt.part.tokens.output || 0;
-            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
-          }
-        } catch {}
+      for (const evt of eachEvent(stdout)) {
+        if (evt.type === "text" && evt.part?.text) {
+          text += evt.part.text;
+        }
+        if (evt.type === "step_finish" && evt.part?.tokens) {
+          usage.prompt_tokens = evt.part.tokens.input || 0;
+          usage.completion_tokens = evt.part.tokens.output || 0;
+          usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+        }
       }
       
       resolve({ text, usage });
     });
     
     proc.on("error", (err) => {
+      clearTimeout(timer);
       reject(err);
     });
     
-    // Timeout after 5 minutes
-    setTimeout(() => {
+    timer = setTimeout(() => {
       proc.kill();
       reject(new Error("OpenCode timeout"));
-    }, 300000);
+    }, TIMEOUT_MS);
   });
 }
 
@@ -164,24 +208,49 @@ async function handleChatCompletions(req, res, body) {
   try {
     const result = await runOpenCode(model, prompt, stream);
     
-    const completion = {
-      id: `chatcmpl-${Date.now().toString(36)}`,
-      object: "chat.completion",
-      created: Math.floor(Date.now() / 1000),
-      model: model,
-      choices: [{
-        index: 0,
-        message: { role: "assistant", content: result.text },
-        finish_reason: "stop",
-      }],
-      usage: result.usage,
-    };
+    const id = `chatcmpl-${Date.now().toString(36)}`;
+    const created = Math.floor(Date.now() / 1000);
+
+    if (stream) {
+      // pi-ai (and other OpenAI clients) ask for stream:true and expect SSE frames.
+      // opencode run yields the whole reply at once, so emit it as a single delta
+      // followed by a proper finish frame and a final usage-only frame.
+      res.writeHead(200, {
+        ...CORS,
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+      const frame = (choices, usage) => {
+        const payload = { id, object: "chat.completion.chunk", created, model, choices };
+        if (usage) payload.usage = usage;
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      };
+      frame([{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }]);
+      frame([{ index: 0, delta: { content: result.text }, finish_reason: null }]);
+      frame([{ index: 0, delta: {}, finish_reason: "stop" }]);
+      if (result.usage) frame([], result.usage);
+      res.end("data: [DONE]\n\n");
+    } else {
+      const completion = {
+        id,
+        object: "chat.completion",
+        created,
+        model,
+        choices: [{
+          index: 0,
+          message: { role: "assistant", content: result.text },
+          finish_reason: "stop",
+        }],
+        usage: result.usage,
+      };
+      sendJson(res, 200, completion);
+    }
     
     log(`${tag} → 200 in ${((Date.now() - t0) / 1000).toFixed(1)}s "${result.text.slice(0, 50)}..."`);
-    sendJson(res, 200, completion);
   } catch (err) {
     log(`${tag} → error: ${err.message}`);
-    sendJson(res, 500, { error: { message: err.message, type: "api_error" } });
+    sendJson(res, err.status || 500, { error: { message: err.message, type: err.type || "api_error" } });
   }
 }
 

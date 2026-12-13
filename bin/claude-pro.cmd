@@ -12,7 +12,8 @@ if "%ZEN_PROXY_JS%"=="" set ZEN_PROXY_JS=%~dp0..\proxy.js
 netstat -an | findstr /C:"127.0.0.1:%PROXY_PORT% " | findstr /C:"LISTENING" >nul
 if not errorlevel 1 goto ready
 echo [claude-pro] starting zen-proxy on 127.0.0.1:%PROXY_PORT% ...
-powershell -NoProfile -Command "Start-Process node -ArgumentList '\"%ZEN_PROXY_JS%\"' -WindowStyle Minimized"
+set ZEN_WORKDIR=%~dp0..
+powershell -NoProfile -Command "Start-Process -FilePath node -ArgumentList ([char]34 + $env:ZEN_PROXY_JS + [char]34) -WorkingDirectory $env:ZEN_WORKDIR -WindowStyle Minimized"
 for /l %%i in (1,1,20) do (
   netstat -an | findstr /C:"127.0.0.1:%PROXY_PORT% " | findstr /C:"LISTENING" >nul && goto ready
   ping -n 2 127.0.0.1 >nul
