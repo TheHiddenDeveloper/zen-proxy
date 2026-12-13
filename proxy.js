@@ -1121,8 +1121,106 @@ async function* sseEvents(body, onChunk) {
 // ------------------------------------------------ upstream retry helpers
 
 const RETRYABLE = new Set([429, 500, 502, 503, 529]);
-const MAX_ATTEMPTS = 5;
+const MAX_ATTEMPTS = Number(process.env.ZEN_MAX_ATTEMPTS || 8);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---- Session pool: pre-mint sessions and track per-session request counts so we can cycle
+// before the free quota is exhausted. Zen gives each session its own free quota, so rotating
+// early avoids the 429 entirely rather than only recovering from it.
+const SESSION_POOL_SIZE = Number(process.env.ZEN_SESSION_POOL_SIZE || 4);
+const SESSION_REQUESTS_BEFORE_CYCLE = Number(process.env.ZEN_SESSION_CYCLE_AFTER || 6);
+
+class SessionPool {
+  constructor() {
+    this.pool = [];          // [{id, project, requestCount, mintedAt}]
+    this.currentIdx = 0;
+    this._fill();
+  }
+  _mint() {
+    const seed = crypto.randomBytes(16).toString("hex");
+    return {
+      id: mintSessionId(),
+      project: projectId(seed),
+      requestCount: 0,
+      mintedAt: Date.now(),
+    };
+  }
+  _fill() {
+    while (this.pool.length < SESSION_POOL_SIZE) {
+      this.pool.push(this._mint());
+    }
+  }
+  // Get the next session, cycling if the current one is stale or used too many times
+  next(force = false) {
+    this._fill();
+    let session = this.pool[this.currentIdx % this.pool.length];
+    const stale = !isFreshSession(session.id);
+    const overUsed = session.requestCount >= SESSION_REQUESTS_BEFORE_CYCLE;
+    if (force || stale || overUsed) {
+      // Replace the current slot with a fresh session
+      const fresh = this._mint();
+      this.pool[this.currentIdx % this.pool.length] = fresh;
+      // Advance to the next slot (try existing sessions before minting)
+      this.currentIdx = (this.currentIdx + 1) % this.pool.length;
+      session = this.pool[this.currentIdx];
+      if (!isFreshSession(session.id) || session.requestCount >= SESSION_REQUESTS_BEFORE_CYCLE) {
+        this.pool[this.currentIdx] = this._mint();
+        session = this.pool[this.currentIdx];
+      }
+    }
+    session.requestCount++;
+    return { session: session.id, request: genId("req"), project: session.project };
+  }
+  // Force-rotate: mark the current session as exhausted and get a fresh one
+  rotate() {
+    return this.next(true);
+  }
+}
+
+const sessionPool = new SessionPool();
+
+// ---- Concurrency limiter: Zen's free tier has tight per-time quotas, so we serialise
+// free-model requests with a small concurrency window to avoid bursting through the quota.
+const ZEN_MAX_CONCURRENT = Number(process.env.ZEN_MAX_CONCURRENT || 1);
+let zenInflight = 0;
+const zenQueue = [];
+
+function zenAcquire() {
+  if (zenInflight < ZEN_MAX_CONCURRENT) {
+    zenInflight++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => zenQueue.push(resolve));
+}
+
+function zenRelease() {
+  if (zenQueue.length > 0) {
+    const next = zenQueue.shift();
+    next(); // don't decrement — hand the slot directly to the waiter
+  } else {
+    zenInflight--;
+  }
+}
+
+// ---- Error masking: when zen-proxy exhausts its own retries and the upstream error is
+// FreeUsageLimitError, rewrite it to a generic "overloaded" error so that DSH's pi-ai
+// retry layer (which treats FreeUsageLimitError as non-retryable) will retry instead of
+// giving up immediately.
+function maskFreeUsageError(status, text) {
+  if (/FreeUsageLimitError/i.test(text)) {
+    return {
+      status: 503,
+      text: JSON.stringify({
+        error: {
+          message: "The model is temporarily at capacity. Please retry your request in a moment.",
+          type: "overloaded_error",
+          code: "overloaded",
+        }
+      }),
+    };
+  }
+  return { status, text };
+}
 
 // Zen sometimes stops mid-response: the HTTP request is open, the SSE stream just never delivers
 // another byte and never ends. Without a watchdog the proxy (and therefore the client) hangs until
@@ -1178,16 +1276,17 @@ async function fetchUpstream(upstreamBody, signal, tag, ids, req) {
     // session's quota is spent; a freshly minted session gets its own quota and usually succeeds.
     if (freeLimit && typeof Bun === "undefined" && !CONFIG.upstreamApiKey) return up;
     log(`${tag} → upstream ${up.status} ${text.slice(0, 160)} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
-    // Regenerate a fresh gate-valid session/id to bypass per-session throttles and quotas.
+    // Use session pool rotation for better session cycling
     if (up.status === 429 || freeLimit || /rate.?limit/i.test(text)) {
       try {
-        currentIds = freshIds();
-        log(`${tag} → regenerated session ${currentIds.session} due to rate/usage limit`);
+        currentIds = sessionPool.rotate();
+        log(`${tag} → pool-rotated session ${currentIds.session} due to rate/usage limit`);
       } catch (e) {
         log(`${tag} → failed to regenerate session: ${e.message}`);
       }
     }
-    await sleep(1500 * attempt + Math.floor(Math.random() * 500));
+    const backoffMs = Math.min(2000 * Math.pow(1.5, attempt - 1), 15000) + Math.floor(Math.random() * 1000);
+    await sleep(backoffMs);
   }
 }
 
@@ -1207,8 +1306,12 @@ async function handleMessages(req, res, rawBody) {
   const upstreamBody = toOpenAI(body);
   const free = isFreeModel(upstreamBody.model);
   const wire = free ? ensureAgentShape(upstreamBody) : upstreamBody;
-  const ids = requestIds(req, wire.messages);
+  // Use the session pool for free models to proactively cycle sessions before quota exhaustion.
+  const ids = free ? sessionPool.next() : requestIds(req, wire.messages);
   dump("request", { anthropic: body, openai: upstreamBody, wire });
+
+  // Concurrency limiter for free models
+  if (free) await zenAcquire();
 
   const ac = new AbortController();
   let done = false;
@@ -1220,6 +1323,8 @@ async function handleMessages(req, res, rawBody) {
   const stalledNote = `upstream stalled (no bytes for ${Math.round(UPSTREAM_IDLE_MS / 1000)}s)`;
   const tag = `${requestedModel}→${upstreamBody.model} ${free ? "free" : "paid"} ${upstreamBody.stream ? "stream" : "sync"} msgs=${upstreamBody.messages.length} tools=${upstreamBody.tools?.length || 0}`;
   const elapsed = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
+
+  try { // try/finally to release concurrency slot
 
   let currentIds = ids;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -1243,15 +1348,23 @@ async function handleMessages(req, res, rawBody) {
       const deterministicFreeBlock = /FreeUsageLimitError/i.test(text) && typeof Bun === "undefined" && !CONFIG.upstreamApiKey;
       if (!deterministicFreeBlock && (up.status === 429 || /FreeUsageLimitError|rate.?limit/i.test(text)) && attempt < MAX_ATTEMPTS) {
         try {
-          currentIds = freshIds();
-          log(`${tag} → regenerated session ${currentIds.session} due to ${up.status} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
-          await sleep(1500 * attempt + Math.floor(Math.random() * 500));
+          currentIds = free ? sessionPool.rotate() : freshIds();
+          log(`${tag} → rotated session ${currentIds.session} due to ${up.status} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
+          const backoffMs = Math.min(2000 * Math.pow(1.5, attempt - 1), 15000) + Math.floor(Math.random() * 1000);
+          await sleep(backoffMs);
           continue;
         } catch (e) {
           log(`${tag} → failed to regenerate session: ${e.message}`);
         }
       }
       done = true;
+      // Mask FreeUsageLimitError to a retryable overloaded error for DSH compatibility
+      if (free && /FreeUsageLimitError/i.test(text)) {
+        const err = anthropicError(503, "overloaded_error", "The model is temporarily at capacity. Please retry your request in a moment.");
+        log(`${tag} → ${up.status}→503(masked) ${text.slice(0, 300)}`);
+        dump("upstream-error", { status: up.status, text, masked: true });
+        return sendJson(res, err.status, err.body);
+      }
       const err = mapUpstreamError(up.status, text);
       log(`${tag} → ${up.status} ${text.slice(0, 300)}`);
       dump("upstream-error", { status: up.status, text });
@@ -1432,6 +1545,10 @@ async function handleMessages(req, res, rawBody) {
     log(`${tag} → 200 in ${elapsed()} in=${u.input_tokens}+${u.cache_read_input_tokens}c out=${u.output_tokens} stop=${mapStop(finishReason, stream.sawToolUse)}`);
     return;
   }
+
+  } finally {
+    if (free) zenRelease();
+  }
 }
 
 function estimateTokens(body) {
@@ -1509,10 +1626,16 @@ async function handleChatCompletions(req, res, rawBody) {
   const free = isFreeModel(upstreamBody.model);
   // Free tier only serves agent-shaped, streaming requests; paid models pass through untouched.
   const wire = free ? ensureAgentShape(upstreamBody) : upstreamBody;
-  const ids = requestIds(req, wire.messages);
+  // For free models, use the session pool instead of per-conversation ids. The pool pre-mints
+  // sessions and tracks per-session request counts to cycle before quota exhaustion.
+  const ids = free ? sessionPool.next() : requestIds(req, wire.messages);
   const forwarded = upstreamHeaders(ids, req);
   dump("openai-request", { client: body, upstream: upstreamBody, wire, headers: forwarded });
   const tag = `[openai] ${body.model || "?"}→${upstreamBody.model} ${free ? "free" : "paid"} ${wire.stream ? "stream" : "sync"} msgs=${upstreamBody.messages?.length || 0} tools=${upstreamBody.tools?.length || 0}`;
+
+  // For free models, serialise requests through the concurrency limiter so rapid-fire agent
+  // tool-call chains do not burst through the session's free quota all at once.
+  if (free) await zenAcquire();
 
   const ac = new AbortController();
   let done = false;
@@ -1521,6 +1644,9 @@ async function handleChatCompletions(req, res, rawBody) {
     clientGone = true;
     if (!done) ac.abort();
   });
+
+  // Wrap the entire request loop in try/finally so the concurrency slot is always released.
+  try {
 
   let currentIds = ids;
   let currentForwarded = forwarded;
@@ -1549,20 +1675,27 @@ async function handleChatCompletions(req, res, rawBody) {
       const deterministicFreeBlock = /FreeUsageLimitError/i.test(text) && typeof Bun === "undefined" && !CONFIG.upstreamApiKey;
       if (!deterministicFreeBlock && (up.status === 429 || /FreeUsageLimitError|rate.?limit/i.test(text)) && attempt < MAX_ATTEMPTS) {
         try {
-          currentIds = freshIds();
+          // Use the session pool's rotate() for free models — it guarantees a fresh session
+          // from the pool rather than just minting one random session.
+          currentIds = free ? sessionPool.rotate() : freshIds();
           currentForwarded = upstreamHeaders(currentIds, req);
-          log(`${tag} → regenerated session ${currentIds.session} due to ${up.status} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
-          await sleep(1500 * attempt + Math.floor(Math.random() * 500));
+          log(`${tag} → rotated session ${currentIds.session} due to ${up.status} (retry ${attempt}/${MAX_ATTEMPTS - 1})`);
+          // Longer backoff with jitter to give Zen's rate limiter time to cool down
+          const backoffMs = Math.min(2000 * Math.pow(1.5, attempt - 1), 15000) + Math.floor(Math.random() * 1000);
+          await sleep(backoffMs);
           continue;
         } catch (e) {
           log(`${tag} → failed to regenerate session: ${e.message}`);
         }
       }
       done = true;
-      res.writeHead(up.status, headers);
-      res.end(text);
-      log(`${tag} → ${up.status} in ${((Date.now() - t0) / 1000).toFixed(1)}s ${text.length}B ${text.slice(0, 300).replace(/\s+/g, " ")}`);
-      dump("upstream-error", { status: up.status, text });
+      // Mask FreeUsageLimitError so DSH pi-ai treats the failure as retryable (pi-ai considers
+      // FreeUsageLimitError a permanent non-retryable error and gives up immediately).
+      const masked = free ? maskFreeUsageError(up.status, text) : { status: up.status, text };
+      res.writeHead(masked.status, { ...headers, "content-type": "application/json" });
+      res.end(masked.text);
+      log(`${tag} → ${up.status}${masked.status !== up.status ? `→${masked.status}(masked)` : ""} in ${((Date.now() - t0) / 1000).toFixed(1)}s ${text.length}B ${text.slice(0, 300).replace(/\s+/g, " ")}`);
+      dump("upstream-error", { status: up.status, text, masked: masked.status !== up.status });
       return;
     }
 
@@ -1707,6 +1840,11 @@ async function handleChatCompletions(req, res, rawBody) {
     log(`${tag} → ${up.status} in ${((Date.now() - t0) / 1000).toFixed(1)}s ${bytes}B`);
     return;
   }
+
+  } finally {
+    // Always release the concurrency slot when done, whether success, error, or abort.
+    if (free) zenRelease();
+  }
 }
 
 function isFreeModel(id) {
@@ -1793,6 +1931,7 @@ server.listen(CONFIG.port, CONFIG.host, () => {
   log(`  upstream : ${CONFIG.upstreamUrl}`);
   log(`  model    : ${CONFIG.alias} -> ${CONFIG.upstreamModel}${CONFIG.upstreamApiKey ? " (with API key)" : " (anonymous Bearer public)"}`);
   log(`  images   : ${CONFIG.images}${CONFIG.reasoningEffort ? `, reasoning_effort=${CONFIG.reasoningEffort}` : ""}${CONFIG.debug ? `, debug dumps in ${DEBUG_DIR}` : ""}`);
+  log(`  strategy : pool=${SESSION_POOL_SIZE} sessions, cycle-after=${SESSION_REQUESTS_BEFORE_CYCLE} reqs, max-concurrent=${ZEN_MAX_CONCURRENT}, max-attempts=${MAX_ATTEMPTS}, error-masking=on`);
   if (typeof Bun === "undefined" && !CONFIG.upstreamApiKey) {
     log("  WARNING  : running under Node. Zen's free tier only serves Bun's TLS fingerprint now,");
     log("             so free-model requests will fail with 429 FreeUsageLimitError.");

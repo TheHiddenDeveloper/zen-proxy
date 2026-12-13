@@ -283,6 +283,10 @@ All via environment variables; defaults in brackets.
 | `CLAUDE_API_URL` | Upstream Messages endpoint `[https://api.anthropic.com/v1/messages]` |
 | `CLAUDE_USER_AGENT` | User-Agent sent to Anthropic `[claude-cli/2.1.311 (external, cli)]`; bump it if Anthropic starts rejecting OAuth requests from old builds |
 | `ZEN_IDLE_TIMEOUT_MS` | Abort an upstream that stops sending bytes and treat it as a retryable failure `[45000]` |
+| `ZEN_SESSION_POOL_SIZE` | Free-model sessions kept pre-minted and rotated through, so a spent quota is skipped instead of hit `[4]` |
+| `ZEN_SESSION_CYCLE_AFTER` | Requests served by one pooled session before it is retired `[6]` |
+| `ZEN_MAX_CONCURRENT` | Free-model requests allowed in flight at once; raise it only if Zen's quota tolerates bursts `[1]` |
+| `ZEN_MAX_ATTEMPTS` | Total upstream attempts per request, including the first, before the error is surfaced `[8]` |
 | `DEBUG` | `1` dumps every request/response JSON to `<tmpdir>/zen-proxy/` |
 
 ## Tests
